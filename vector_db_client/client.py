@@ -31,6 +31,9 @@ from .models import (
     SearchExplanation,
     ReindexJob,
     StartReindexResponse,
+    SubgraphResponse,
+    GetRestorePointsResponse,
+    RestoreResponse,
 )
 from .exceptions import (
     VectorDBError,
@@ -243,6 +246,7 @@ class VectorDBClient:
         bm25_text_field: Optional[str] = None,
         quantization: Optional[QuantizationConfig] = None,
         tiered_storage: Optional[TieredStorageConfig] = None,
+        retention_days: Optional[int] = None,
     ) -> Collection:
         """
         Create a new collection.
@@ -253,11 +257,15 @@ class VectorDBClient:
             distance: Distance metric to use
             enable_bm25: Optional; enable BM25 index for hybrid search (default: False)
             bm25_text_field: Optional; metadata key used as text for BM25 (default: "text")
-            quantization: Optional; quantization config (use ``QuantizationConfig.scalar_int8()``
-                to enable SQ8 compression with ~4x memory savings)
+            quantization: Optional; quantization config. Use
+                ``QuantizationConfig.scalar_int8()`` for SQ8 (with optional QJL
+                residual correction via ``enable_qjl=True``), or
+                ``QuantizationConfig.polar_quant()`` for PolarQuant.
             tiered_storage: Optional; tiered storage config. When enabled, points are
                 automatically moved between Hot (RAM), Warm (mmap), and Cold (disk)
                 tiers based on access frequency.
+            retention_days: Optional; automatically purge WAL entries older than this
+                many days. ``None`` means keep data indefinitely (default).
 
         Returns:
             Created collection
@@ -280,6 +288,8 @@ class VectorDBClient:
             payload["quantization"] = quantization.to_dict()
         if tiered_storage is not None:
             payload["tiered_storage"] = tiered_storage.to_dict()
+        if retention_days is not None:
+            payload["retention_days"] = retention_days
 
         response = await self._request("POST", "/api/v1/collections", json_data=payload)
         data = await response.json()
@@ -289,7 +299,29 @@ class VectorDBClient:
             dimension=data["dimension"],
             distance=DistanceMetric(data["distance"]),
             created_at=data.get("created_at"),
+            retention_days=data.get("retention_days"),
         )
+
+    async def patch_collection(
+        self,
+        name: str,
+        retention_days: Optional[int] = None,
+    ) -> None:
+        """
+        Update mutable settings on an existing collection.
+
+        Currently supports updating ``retention_days``.
+        Pass ``retention_days=None`` (as an explicit ``null``) to disable retention.
+
+        Args:
+            name: Collection name
+            retention_days: New retention period in days, or ``None`` to disable.
+
+        Raises:
+            CollectionNotFoundError: If collection doesn't exist
+        """
+        payload: Dict[str, Any] = {"retention_days": retention_days}
+        await self._request("PATCH", f"/api/v1/collections/{name}", json_data=payload)
     
     async def list_collections(self) -> List[CollectionListItem]:
         """
@@ -440,6 +472,7 @@ class VectorDBClient:
         budget_ms: Optional[int] = None,
         namespace: Optional[str] = None,
         vector_field: Optional[str] = None,
+        rerank: bool = False,
     ) -> SearchResponse:
         """
         Search for similar vectors in a collection.
@@ -455,9 +488,13 @@ class VectorDBClient:
             namespace: Optional logical namespace (multitenancy) to restrict results.
             vector_field: Optional named vector field to search against (e.g.
                 "title_vector", "content_vector"). Omit or "default" for main vector.
+            rerank: When ``True``, re-score the top candidates with the
+                integrated Cross-Encoder ONNX model. Requires the server to be
+                built with the ``rerank`` feature. Response will include
+                ``rerank_ms`` timing. Default: False.
 
         Returns:
-            SearchResponse with results, took_ms, and optional query_id.
+            SearchResponse with results, took_ms, optional query_id, and optional rerank_ms.
 
         Raises:
             CollectionNotFoundError: If collection doesn't exist
@@ -481,6 +518,9 @@ class VectorDBClient:
         if vector_field is not None:
             payload["vector_field"] = vector_field
 
+        if rerank:
+            payload["rerank"] = True
+
         response = await self._request(
             "POST",
             f"/api/v1/collections/{collection}/search",
@@ -501,12 +541,19 @@ class VectorDBClient:
         data = await response.json()
         return [ApiKeyInfo.from_dict(item) for item in data]
 
-    async def create_key(self, name: str) -> CreateKeyResponse:
+    async def create_key(
+        self,
+        name: str,
+        allowed_namespaces: Optional[List[str]] = None,
+    ) -> CreateKeyResponse:
         """
         Create a new API key. The raw key is returned only once; store it securely.
 
         Args:
             name: Display name for the key (trimmed).
+            allowed_namespaces: Optional list of namespaces this key is restricted to.
+                When set, the key can only access points in the given namespaces.
+                ``None`` (default) means unrestricted access.
 
         Returns:
             CreateKeyResponse including the raw `key` (only time it is returned).
@@ -517,11 +564,31 @@ class VectorDBClient:
         trimmed = name.strip()
         if not trimmed:
             raise InvalidPayloadError("name is required")
-        response = await self._request(
-            "POST", "/api/v1/keys", json_data={"name": trimmed}
-        )
+        payload: Dict[str, Any] = {"name": trimmed}
+        if allowed_namespaces is not None:
+            payload["allowed_namespaces"] = allowed_namespaces
+        response = await self._request("POST", "/api/v1/keys", json_data=payload)
         data = await response.json()
         return CreateKeyResponse.from_dict(data)
+
+    async def update_key(
+        self,
+        key_id: int,
+        allowed_namespaces: Optional[List[str]],
+    ) -> None:
+        """
+        Update the namespace restrictions on an existing API key.
+
+        Args:
+            key_id: Numeric id of the key (from list_keys or create_key).
+            allowed_namespaces: New list of allowed namespaces, or ``None`` to
+                remove all namespace restrictions (grant unrestricted access).
+        """
+        await self._request(
+            "PUT",
+            f"/api/v1/keys/{key_id}",
+            json_data={"allowed_namespaces": allowed_namespaces},
+        )
 
     async def delete_key(self, key_id: int) -> None:
         """
@@ -848,3 +915,124 @@ class VectorDBClient:
         )
         data = await response.json()
         return [ReindexJob.from_dict(j) for j in data["jobs"]]
+
+    # ─── Graph ──────────────────────────────────────────────────────────────
+
+    async def link_points(
+        self,
+        collection: str,
+        from_id: str,
+        to_id: str,
+    ) -> None:
+        """
+        Create a non-directed relation (graph edge) between two points.
+
+        The edge is persisted in the WAL and reflected in the stored point
+        data (``relations`` field). Both points must exist in the collection.
+
+        Args:
+            collection: Collection name
+            from_id: ID of the source point
+            to_id: ID of the target point
+
+        Raises:
+            CollectionNotFoundError: If collection doesn't exist
+            InvalidPayloadError: If either point ID doesn't exist
+        """
+        await self._request(
+            "POST",
+            f"/api/v1/collections/{collection}/points/link",
+            json_data={"from": from_id, "to": to_id},
+        )
+
+    async def get_subgraph(
+        self,
+        collection: str,
+        center_id: str,
+        depth: int = 1,
+        seed: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> "SubgraphResponse":
+        """
+        Retrieve a BFS subgraph rooted at a given point.
+
+        Args:
+            collection: Collection name
+            center_id: ID of the center (root) point for BFS traversal
+            depth: Number of BFS hops from the center (default: 1)
+            seed: When provided, seed the BFS traversal for deterministic sampling
+            limit: Maximum total number of nodes to return
+
+        Returns:
+            SubgraphResponse with ``nodes`` and ``edges`` lists.
+
+        Raises:
+            CollectionNotFoundError: If collection doesn't exist
+        """
+        params: Dict[str, Any] = {"center_id": center_id, "depth": depth}
+        if seed is not None:
+            params["seed"] = seed
+        if limit is not None:
+            params["limit"] = limit
+
+        query_string = "&".join(f"{k}={v}" for k, v in params.items())
+        response = await self._request(
+            "GET",
+            f"/api/v1/collections/{collection}/graph/subgraph?{query_string}",
+        )
+        data = await response.json()
+        return SubgraphResponse.from_dict(data)
+
+    # ─── Point-in-Time Recovery (PITR) ──────────────────────────────────────
+
+    async def get_restore_points(self) -> "GetRestorePointsResponse":
+        """
+        List available restore points (snapshot + WAL timestamps) per collection.
+
+        Returns:
+            GetRestorePointsResponse with a list of RestorePoint entries,
+            one per collection.
+
+        Raises:
+            VectorDBError: If the server returns an error (e.g. not Admin)
+        """
+        response = await self._request("GET", "/api/v1/admin/restore/points")
+        data = await response.json()
+        return GetRestorePointsResponse.from_dict(data)
+
+    async def restore_to_timestamp(
+        self,
+        timestamp: int,
+        collection: Optional[str] = None,
+    ) -> "RestoreResponse":
+        """
+        Restore one or all collections to their state at a given Unix timestamp.
+
+        The server loads the latest snapshot taken *before* ``timestamp`` and
+        replays the WAL up to but not including entries after that timestamp.
+
+        .. warning::
+            This operation restarts the in-memory state of the affected
+            collection(s). Confirm before calling in production.
+
+        Args:
+            timestamp: Target Unix timestamp in seconds.
+            collection: Collection name to restore. When ``None`` (default),
+                all collections are restored.
+
+        Returns:
+            RestoreResponse with a message and list of restored collection names.
+
+        Raises:
+            VectorDBError: If the server returns an error (e.g. not Admin)
+        """
+        payload: Dict[str, Any] = {"timestamp": timestamp}
+        if collection is not None:
+            payload["collection"] = collection
+        response = await self._request(
+            "POST",
+            "/api/v1/admin/restore",
+            json_data=payload,
+        )
+        data = await response.json()
+        return RestoreResponse.from_dict(data)

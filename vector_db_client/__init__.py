@@ -18,6 +18,7 @@ from .models import (
     # Quantization
     ScalarType,
     ScalarQuantizationConfig,
+    PolarQuantizationConfig,
     QuantizationConfig,
     # Tiered Storage
     TieredStorageConfig,
@@ -45,6 +46,14 @@ from .models import (
     WsAckMessage,
     WsEventMessage,
     WsErrorMessage,
+    # Graph
+    GraphNode,
+    GraphEdge,
+    SubgraphResponse,
+    # PITR
+    RestorePoint,
+    GetRestorePointsResponse,
+    RestoreResponse,
 )
 from .exceptions import (
     VectorDBError,
@@ -77,6 +86,7 @@ __all__ = [
     # Quantization
     "ScalarType",
     "ScalarQuantizationConfig",
+    "PolarQuantizationConfig",
     "QuantizationConfig",
     # Tiered Storage
     "TieredStorageConfig",
@@ -104,6 +114,14 @@ __all__ = [
     "WsAckMessage",
     "WsEventMessage",
     "WsErrorMessage",
+    # Graph
+    "GraphNode",
+    "GraphEdge",
+    "SubgraphResponse",
+    # PITR
+    "RestorePoint",
+    "GetRestorePointsResponse",
+    "RestoreResponse",
     # Exceptions
     "VectorDBError",
     "CollectionNotFoundError",
@@ -115,4 +133,4 @@ __all__ = [
     "ConnectionError",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.4.0"

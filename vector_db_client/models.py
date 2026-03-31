@@ -31,11 +31,19 @@ class ScalarQuantizationConfig:
         dtype: Scalar data type (currently only Int8).
         always_ram: Keep original f32 vectors in RAM for re-ranking (default: False).
         quantile: Percentile used for min/max calibration, 0-100 (default: 99.5).
+        enable_qjl: Enable QJL (Quantized Johnson-Lindenstrauss) residual correction
+            to reduce quantization bias and improve recall@10. Default: False.
+        qjl_m: Number of JL projection dimensions (32–128, default: 64).
+            Higher values improve recall at the cost of extra memory.
+        qjl_seed: Random seed for the deterministic JL projection matrix (default: 42).
     """
 
     dtype: ScalarType = ScalarType.INT8
     always_ram: bool = False
     quantile: float = 99.5
+    enable_qjl: bool = False
+    qjl_m: int = 64
+    qjl_seed: int = 42
 
     def to_dict(self) -> dict:
         """Serialize to the server's JSON format."""
@@ -44,6 +52,10 @@ class ScalarQuantizationConfig:
             d["always_ram"] = True
         if self.quantile != 99.5:
             d["quantile"] = self.quantile
+        if self.enable_qjl:
+            d["enable_qjl"] = True
+            d["qjl_m"] = self.qjl_m
+            d["qjl_seed"] = self.qjl_seed
         return d
 
     @classmethod
@@ -53,60 +65,123 @@ class ScalarQuantizationConfig:
             dtype=ScalarType(data["dtype"]),
             always_ram=data.get("always_ram", False),
             quantile=data.get("quantile", 99.5),
+            enable_qjl=data.get("enable_qjl", False),
+            qjl_m=data.get("qjl_m", 64),
+            qjl_seed=data.get("qjl_seed", 42),
         )
+
+
+# ─── Polar Quantization ───────────────────────────────────────────────────
+
+
+@dataclass
+class PolarQuantizationConfig:
+    """Configuration for PolarQuant quantization.
+
+    Converts Cartesian vectors to recursive polar coordinates ``(radius, angles)``.
+    No per-block calibration is needed — angle boundaries are fixed in ``[0, 2π]``.
+
+    Attributes:
+        bits_per_angle: Number of bits used to quantize each angle (default: 8 = 256 levels).
+    """
+
+    bits_per_angle: int = 8
+
+    def to_dict(self) -> dict:
+        """Serialize to the server's JSON format."""
+        d: Dict[str, Any] = {}
+        if self.bits_per_angle != 8:
+            d["bits_per_angle"] = self.bits_per_angle
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PolarQuantizationConfig":
+        """Create from a dictionary."""
+        return cls(bits_per_angle=data.get("bits_per_angle", 8))
 
 
 @dataclass
 class QuantizationConfig:
     """Vector quantization configuration.
 
-    Use ``QuantizationConfig.none()`` for no quantization (default), or
-    ``QuantizationConfig.scalar(...)`` to enable SQ8 compression.
+    Use ``QuantizationConfig.none()`` for no quantization (default),
+    ``QuantizationConfig.scalar_int8(...)`` to enable SQ8 compression, or
+    ``QuantizationConfig.polar_quant(...)`` to enable PolarQuant.
 
     The server serializes this as a tagged enum:
       - ``"None"``
       - ``{"Scalar": {"dtype": "Int8", ...}}``
+      - ``{"Polar": {"bits_per_angle": 8}}``
     """
 
     scalar: Optional[ScalarQuantizationConfig] = None
+    polar: Optional[PolarQuantizationConfig] = None
 
     # ── Convenience constructors ──────────────────────────────────────
 
     @classmethod
     def none(cls) -> "QuantizationConfig":
         """No quantization (default)."""
-        return cls(scalar=None)
+        return cls()
 
     @classmethod
     def scalar_int8(
         cls,
         always_ram: bool = False,
         quantile: float = 99.5,
+        enable_qjl: bool = False,
+        qjl_m: int = 64,
+        qjl_seed: int = 42,
     ) -> "QuantizationConfig":
-        """Enable SQ8 (Int8) scalar quantization."""
+        """Enable SQ8 (Int8) scalar quantization with optional QJL residual correction.
+
+        Args:
+            always_ram: Keep original f32 vectors in RAM for asymmetric re-ranking.
+            quantile: Calibration percentile for min/max (default 99.5).
+            enable_qjl: Enable QJL residual correction to improve recall@10.
+            qjl_m: Number of JL projection dimensions (32–128, default 64).
+            qjl_seed: Seed for the deterministic JL projection matrix (default 42).
+        """
         return cls(
             scalar=ScalarQuantizationConfig(
                 dtype=ScalarType.INT8,
                 always_ram=always_ram,
                 quantile=quantile,
+                enable_qjl=enable_qjl,
+                qjl_m=qjl_m,
+                qjl_seed=qjl_seed,
             )
         )
+
+    @classmethod
+    def polar_quant(cls, bits_per_angle: int = 8) -> "QuantizationConfig":
+        """Enable PolarQuant (recursive polar-coordinates quantization).
+
+        Args:
+            bits_per_angle: Bits per quantized angle (default 8 = 256 levels).
+        """
+        return cls(polar=PolarQuantizationConfig(bits_per_angle=bits_per_angle))
 
     # ── Serialization ─────────────────────────────────────────────────
 
     def to_dict(self) -> Any:
         """Serialize to the server's tagged-enum JSON format."""
-        if self.scalar is None:
-            return "None"
-        return {"Scalar": self.scalar.to_dict()}
+        if self.scalar is not None:
+            return {"Scalar": self.scalar.to_dict()}
+        if self.polar is not None:
+            return {"Polar": self.polar.to_dict()}
+        return "None"
 
     @classmethod
     def from_dict(cls, data: Any) -> "QuantizationConfig":
         """Deserialize from the server's tagged-enum JSON format."""
         if data is None or data == "None":
             return cls.none()
-        if isinstance(data, dict) and "Scalar" in data:
-            return cls(scalar=ScalarQuantizationConfig.from_dict(data["Scalar"]))
+        if isinstance(data, dict):
+            if "Scalar" in data:
+                return cls(scalar=ScalarQuantizationConfig.from_dict(data["Scalar"]))
+            if "Polar" in data:
+                return cls(polar=PolarQuantizationConfig.from_dict(data["Polar"]))
         return cls.none()
 
 
@@ -200,6 +275,7 @@ class Point:
     namespace: Optional[str] = None
     ttl: Optional[int] = None
     vectors: Optional[Dict[str, List[float]]] = None
+    relations: Optional[List[str]] = None
 
     def to_dict(self) -> dict:
         """Convert point to dictionary for API requests."""
@@ -214,6 +290,8 @@ class Point:
             d["ttl"] = self.ttl
         if self.vectors is not None:
             d["vectors"] = self.vectors
+        if self.relations is not None:
+            d["relations"] = self.relations
         return d
 
     @classmethod
@@ -226,6 +304,7 @@ class Point:
             namespace=data.get("namespace"),
             ttl=data.get("ttl"),
             vectors=data.get("vectors"),
+            relations=data.get("relations"),
         )
 
 
@@ -237,6 +316,7 @@ class Collection:
     dimension: int
     distance: DistanceMetric
     created_at: Optional[int] = None
+    retention_days: Optional[int] = None
     
     def to_dict(self) -> dict:
         """Convert collection to dictionary for API requests."""
@@ -256,6 +336,7 @@ class CollectionListItem:
     num_points: int
     created_at: int
     distance: DistanceMetric = DistanceMetric.COSINE
+    retention_days: Optional[int] = None
     
     @classmethod
     def from_dict(cls, data: dict) -> "CollectionListItem":
@@ -266,6 +347,7 @@ class CollectionListItem:
             num_points=data["num_points"],
             created_at=data["created_at"],
             distance=DistanceMetric(data["distance"]) if "distance" in data else DistanceMetric.COSINE,
+            retention_days=data.get("retention_days"),
         )
 
 
@@ -293,6 +375,7 @@ class CollectionDetail:
     last_updated: int
     distance: DistanceMetric
     stats: CollectionStats
+    retention_days: Optional[int] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "CollectionDetail":
@@ -303,6 +386,7 @@ class CollectionDetail:
             last_updated=data["last_updated"],
             distance=DistanceMetric(data["distance"]),
             stats=CollectionStats.from_dict(data["stats"]),
+            retention_days=data.get("retention_days"),
         )
 
 
@@ -319,6 +403,7 @@ class PointDetail:
     created_at: int
     namespace: Optional[str] = None
     vectors: Optional[Dict[str, List[float]]] = None
+    relations: Optional[List[str]] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "PointDetail":
@@ -329,6 +414,7 @@ class PointDetail:
             created_at=data["created_at"],
             namespace=data.get("namespace"),
             vectors=data.get("vectors"),
+            relations=data.get("relations"),
         )
 
 
@@ -400,6 +486,7 @@ class ApiKeyInfo:
     name: str
     key_prefix: str
     created_at: int
+    allowed_namespaces: Optional[List[str]] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "ApiKeyInfo":
@@ -409,6 +496,7 @@ class ApiKeyInfo:
             name=data["name"],
             key_prefix=data["key_prefix"],
             created_at=data["created_at"],
+            allowed_namespaces=data.get("allowed_namespaces"),
         )
 
 
@@ -421,6 +509,7 @@ class CreateKeyResponse:
     key: str
     key_prefix: str
     created_at: int
+    allowed_namespaces: Optional[List[str]] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "CreateKeyResponse":
@@ -431,6 +520,7 @@ class CreateKeyResponse:
             key=data["key"],
             key_prefix=data["key_prefix"],
             created_at=data["created_at"],
+            allowed_namespaces=data.get("allowed_namespaces"),
         )
 
 
@@ -655,6 +745,7 @@ class SearchResponse:
     results: List[SearchResult]
     took_ms: int
     query_id: Optional[str] = None
+    rerank_ms: Optional[int] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "SearchResponse":
@@ -662,6 +753,7 @@ class SearchResponse:
             results=[SearchResult.from_dict(r) for r in data["results"]],
             took_ms=data["took_ms"],
             query_id=data.get("query_id"),
+            rerank_ms=data.get("rerank_ms"),
         )
 
 
@@ -810,4 +902,114 @@ class WsErrorMessage:
         return cls(
             message=data["message"],
             code=data["code"],
+        )
+
+
+# ─── Graph ────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class GraphNode:
+    """A node in a collection graph (a point with minimal fields for traversal)."""
+
+    id: str
+    metadata: Optional[Dict[str, Any]] = None
+    vector: Optional[List[float]] = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "GraphNode":
+        return cls(
+            id=data["id"],
+            metadata=data.get("metadata"),
+            vector=data.get("vector"),
+        )
+
+
+@dataclass
+class GraphEdge:
+    """A directed edge between two points in a collection graph."""
+
+    from_id: str
+    to_id: str
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "GraphEdge":
+        return cls(
+            from_id=data["from"],
+            to_id=data["to"],
+        )
+
+
+@dataclass
+class SubgraphResponse:
+    """BFS subgraph rooted at a center point.
+
+    Returned by ``GET /api/v1/collections/{name}/graph/subgraph``.
+    """
+
+    nodes: List[GraphNode]
+    edges: List[GraphEdge]
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "SubgraphResponse":
+        return cls(
+            nodes=[GraphNode.from_dict(n) for n in data.get("nodes", [])],
+            edges=[GraphEdge.from_dict(e) for e in data.get("edges", [])],
+        )
+
+
+# ─── Point-in-Time Recovery (PITR) ───────────────────────────────────────
+
+
+@dataclass
+class RestorePoint:
+    """Available restore point for a single collection.
+
+    Contains the snapshot timestamp and the WAL time range that can be
+    replayed on top of it.
+    """
+
+    collection: str
+    snapshot_timestamp: Optional[int] = None
+    wal_min_timestamp: Optional[int] = None
+    wal_max_timestamp: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "RestorePoint":
+        return cls(
+            collection=data["collection"],
+            snapshot_timestamp=data.get("snapshot_timestamp"),
+            wal_min_timestamp=data.get("wal_min_timestamp"),
+            wal_max_timestamp=data.get("wal_max_timestamp"),
+        )
+
+
+@dataclass
+class GetRestorePointsResponse:
+    """Response from ``GET /api/v1/admin/restore/points``.
+
+    Lists available restore points per collection.
+    """
+
+    collections: List[RestorePoint]
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "GetRestorePointsResponse":
+        return cls(
+            collections=[RestorePoint.from_dict(c) for c in data.get("collections", [])],
+        )
+
+
+@dataclass
+class RestoreResponse:
+    """Response from ``POST /api/v1/admin/restore``."""
+
+    message: str
+    collections_restored: List[str]
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "RestoreResponse":
+        return cls(
+            message=data["message"],
+            collections_restored=data.get("collections_restored", []),
         )
